@@ -103,8 +103,17 @@ pub struct MediaDescription {
     pub fmt: Vec<String>,
     /// rtpmap(如 "96 PS/90000")。
     pub rtpmap: Option<String>,
-    /// SSRC(GB28181 y= 行)。
+    /// SSRC 数值(GB28181 y= 行),用于填 RTP 头。
     pub ssrc: Option<u32>,
+    /// SSRC 原始文本,用于回显 y= 行。
+    ///
+    /// 国标 SSRC 是定长 10 位十进制字符串(首位 0=实时/1=回放,
+    /// 中 5 位域区号,末 4 位序号),如 `0200004235`。若按 u32 解析再
+    /// 序列化会丢掉前导零(变成 `200004235`),平台按字符串匹配收不到流。
+    /// 故解析时保留原文,回显时原样写回。
+    pub ssrc_raw: Option<String>,
+    /// 媒体方向(`a=sendonly` / `recvonly` / `sendrecv` / `inactive`)。
+    pub direction: Option<String>,
 }
 
 impl SessionDescription {
@@ -117,6 +126,8 @@ impl SessionDescription {
         let mut media_desc = None;
         let mut rtpmap = None;
         let mut ssrc = None;
+        let mut ssrc_raw = None;
+        let mut direction = None;
         let mut download_speed = None;
         let mut setup = None;
         let mut connection_mode = None;
@@ -146,15 +157,24 @@ impl SessionDescription {
                     setup = Some(value.trim().to_string());
                 } else if let Some(value) = rest.strip_prefix("connection:") {
                     connection_mode = Some(value.trim().to_string());
+                } else if is_sdp_direction(rest) {
+                    direction = Some(rest.trim().to_ascii_lowercase());
                 }
             } else if let Some(rest) = line.strip_prefix("y=") {
-                ssrc = rest.trim().parse::<u32>().ok();
+                let raw = rest.trim();
+                ssrc = raw.parse::<u32>().ok();
+                // 保留原文以便回显时不丢前导零(国标 SSRC 定长 10 位)。
+                if ssrc.is_some() {
+                    ssrc_raw = Some(raw.to_string());
+                }
             }
         }
 
         let mut media = media_desc.ok_or_else(|| Error::Sip("SDP 缺少 m= 行".into()))?;
         media.rtpmap = rtpmap;
         media.ssrc = ssrc;
+        media.ssrc_raw = ssrc_raw;
+        media.direction = direction;
 
         Ok(SessionDescription {
             origin: origin.ok_or_else(|| Error::Sip("SDP 缺少 o= 行".into()))?,
@@ -208,6 +228,8 @@ impl SessionDescription {
                 fmt: vec!["96".into()],
                 rtpmap: Some("96 PS/90000".into()),
                 ssrc: Some(ssrc),
+                ssrc_raw: None,
+                direction: Some("sendonly".into()),
             },
             download_speed: None,
             setup: tcp.then(|| "active".into()),
@@ -217,10 +239,14 @@ impl SessionDescription {
 
     /// 根据平台 offer 构造设备侧 SDP answer。
     ///
-    /// 回放/下载必须保留 offer 的业务会话名和时间窗。TCP 角色按
+    /// 回放/下载必须保留 offer 的业务会话名和时间窗。设备点播/回放/下载
+    /// 均为推流,answer 声明 `a=sendonly`。`y=` 优先回显 offer 原文,保住
+    /// 国标定长 10 位 SSRC 的前导零。TCP 角色按
     /// [`Self::device_media_transport`]:设备主动时 answer 声明 `setup:active`
     /// (端口按 RFC 4145 填 discard 9);设备被动时声明 `setup:passive`,
     /// `rtp_port` 必须是真实监听端口。两种都带 `connection:new`。
+    /// UDP 的 `rtp_port` 必须是本端真实源端口,不能为 0(RFC 3264 将
+    /// answer 端口 0 视为拒绝该媒体)。
     pub fn new_device_answer(
         username: &str,
         local_ip: IpAddr,
@@ -236,6 +262,8 @@ impl SessionDescription {
         }
         answer.session_name = offer.session_name.clone();
         answer.timing = offer.timing.clone();
+        // 回显平台 y= 原文,避免按 u32 打印丢掉前导零。
+        answer.media.ssrc_raw = offer.media.ssrc_raw.clone();
         answer
     }
 }
@@ -278,7 +306,13 @@ impl fmt::Display for SessionDescription {
         if let Some(ref connection_mode) = self.connection_mode {
             write!(f, "a=connection:{}\r\n", connection_mode)?;
         }
-        if let Some(ssrc) = self.media.ssrc {
+        if let Some(ref direction) = self.media.direction {
+            write!(f, "a={}\r\n", direction)?;
+        }
+        // 优先写回原文,保住国标定长 10 位 SSRC 的前导零。
+        if let Some(ref raw) = self.media.ssrc_raw {
+            write!(f, "y={}\r\n", raw)?;
+        } else if let Some(ssrc) = self.media.ssrc {
             write!(f, "y={}\r\n", ssrc)?;
         }
         Ok(())
@@ -488,7 +522,16 @@ fn parse_media(s: &str) -> Result<MediaDescription> {
         fmt: parts[3..].iter().map(|&s| s.to_string()).collect(),
         rtpmap: None,
         ssrc: None,
+        ssrc_raw: None,
+        direction: None,
     })
+}
+
+fn is_sdp_direction(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "sendonly" | "recvonly" | "sendrecv" | "inactive"
+    )
 }
 
 #[cfg(test)]
@@ -607,11 +650,14 @@ y=1234567890\r
         assert!(text.contains("o=34020000001320000132 "));
         assert!(text.contains("c=IN IP4 10.0.0.2"));
         assert!(text.contains("m=video 8000 RTP/AVP 96"));
+        assert!(text.contains("a=sendonly\r\n"));
         assert!(text.contains("y=2864434397")); // 0xAABBCCDD
 
-        // TCP 模式 proto 应为 TCP/RTP/AVP。
+        // TCP 模式 proto 应为 TCP/RTP/AVP,同样声明 sendonly。
         let sdp_tcp = SessionDescription::new_device_response("dev", ip, 8000, 1, true);
-        assert!(sdp_tcp.to_string().contains("m=video 8000 TCP/RTP/AVP 96"));
+        let tcp_text = sdp_tcp.to_string();
+        assert!(tcp_text.contains("m=video 8000 TCP/RTP/AVP 96"));
+        assert!(tcp_text.contains("a=sendonly\r\n"));
     }
 
     #[test]
@@ -645,6 +691,7 @@ y=1031889862\r\n",
         assert!(answer.contains("m=video 9 TCP/RTP/AVP 96\r\n"));
         assert!(answer.contains("a=setup:active\r\n"));
         assert!(answer.contains("a=connection:new\r\n"));
+        assert!(answer.contains("a=sendonly\r\n"));
         assert!(answer.contains("y=1031889862\r\n"));
     }
 
@@ -677,6 +724,9 @@ y=0100000001\r\n",
         assert!(answer.contains("m=video 51234 TCP/RTP/AVP 96\r\n"));
         assert!(answer.contains("a=setup:passive\r\n"));
         assert!(answer.contains("a=connection:new\r\n"));
+        assert!(answer.contains("a=sendonly\r\n"));
+        assert!(answer.contains("y=0100000001\r\n"));
+        assert!(!answer.contains("y=100000001\r\n"));
     }
 
     #[test]
@@ -722,6 +772,7 @@ y=1031889862\r\n",
         assert!(answer.contains("t=1788099767 1788099787\r\n"));
         assert!(answer.contains("a=setup:active\r\n"));
         assert!(answer.contains("a=connection:new\r\n"));
+        assert!(answer.contains("a=sendonly\r\n"));
     }
 
     #[test]
@@ -755,5 +806,41 @@ y=1234567890\r\n";
         assert!(!sdp.is_download());
         assert!(!sdp.is_playback());
         assert_eq!(sdp.download_speed, None);
+    }
+
+    #[test]
+    fn udp点播应答_非零端口_sendonly_并保留ssrc前导零() {
+        let offer = SessionDescription::parse(
+            "v=0\r\n\
+o=34020000002000000001 0 0 IN IP4 192.168.10.170\r\n\
+s=Play\r\n\
+c=IN IP4 192.168.10.170\r\n\
+t=0 0\r\n\
+m=video 17002 RTP/AVP 96\r\n\
+a=rtpmap:96 PS/90000\r\n\
+a=recvonly\r\n\
+y=0800000003\r\n",
+        )
+        .unwrap();
+        assert_eq!(offer.device_media_transport(), MediaTransport::Udp);
+        assert_eq!(offer.media.ssrc, Some(800_000_003));
+        assert_eq!(offer.media.ssrc_raw.as_deref(), Some("0800000003"));
+        assert_eq!(offer.media.direction.as_deref(), Some("recvonly"));
+
+        let answer = SessionDescription::new_device_answer(
+            "34020000001320000001",
+            "192.168.10.80".parse().unwrap(),
+            18000,
+            800_000_003,
+            &offer,
+        )
+        .to_string();
+
+        assert!(answer.contains("m=video 18000 RTP/AVP 96\r\n"));
+        assert!(answer.contains("a=sendonly\r\n"));
+        assert!(answer.contains("y=0800000003\r\n"));
+        assert!(!answer.contains("m=video 0 "));
+        assert!(!answer.contains("y=800000003\r\n"));
+        assert!(!answer.contains("a=recvonly\r\n"));
     }
 }

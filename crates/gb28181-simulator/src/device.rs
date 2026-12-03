@@ -4820,17 +4820,17 @@ impl DeviceSimulator {
             .local_host()
             .parse()
             .unwrap_or_else(|_| transport.local_addr().map(|a| a.ip()).unwrap_or(rtp_host));
+        // 绑定通配地址:local_host 可能是 NAT 外部地址,不一定在本机网卡上。
+        let bind_ip: IpAddr = if local_ip.is_ipv4() {
+            std::net::Ipv4Addr::UNSPECIFIED.into()
+        } else {
+            std::net::Ipv6Addr::UNSPECIFIED.into()
+        };
         // 设备被动:先绑定监听端口,answer 里写真实端口,平台收到 200 OK 后连入。
         // 只有确实要推流时才绑定,避免无源会话白占端口。
         let passive_listener = if media_transport == sip_core::MediaTransport::TcpPassive
             && source.is_some()
         {
-            // 绑定通配地址:local_host 可能是 NAT 外部地址,不一定在本机网卡上。
-            let bind_ip: IpAddr = if local_ip.is_ipv4() {
-                std::net::Ipv4Addr::UNSPECIFIED.into()
-            } else {
-                std::net::Ipv6Addr::UNSPECIFIED.into()
-            };
             match tokio::net::TcpListener::bind(SocketAddr::new(bind_ip, 0)).await {
                 Ok(listener) => Some(listener),
                 Err(error) => {
@@ -4845,10 +4845,44 @@ impl DeviceSimulator {
         } else {
             None
         };
+        // UDP:先绑定本端源端口,answer 写真实端口。RFC 3264 将 answer 端口 0
+        // 视为拒绝该媒体,不能再写死 0。
+        let udp_socket = if media_transport == sip_core::MediaTransport::Udp {
+            match tokio::net::UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await {
+                Ok(socket) => Some(socket),
+                Err(error) => {
+                    tracing::warn!(%error, %local_ip, "UDP 推流本端端口绑定失败");
+                    let unavailable = sip_core::SipMessage::Response(
+                        builder::response_status_tagged(req, 488, "Not Acceptable Here", &to_tag),
+                    );
+                    transport.send_to(&unavailable, from).await?;
+                    return Ok(true);
+                }
+            }
+        } else {
+            None
+        };
+        let udp_answer_port = udp_socket
+            .as_ref()
+            .and_then(|socket| socket.local_addr().ok())
+            .map(|addr| addr.port())
+            .filter(|port| *port != 0);
+        if media_transport == sip_core::MediaTransport::Udp && udp_answer_port.is_none() {
+            tracing::warn!(%local_ip, "UDP 推流无法读取本端端口");
+            let unavailable = sip_core::SipMessage::Response(builder::response_status_tagged(
+                req,
+                488,
+                "Not Acceptable Here",
+                &to_tag,
+            ));
+            transport.send_to(&unavailable, from).await?;
+            return Ok(true);
+        }
         // RFC 4145:设备主动时 answer 使用 discard port 9,实际媒体目标仍为
         // 平台 offer 中的 c=/m= 地址;设备被动时写真实监听端口。
+        // UDP 写本端真实源端口,供平台核对且避免被当成拒绝媒体。
         let answer_port = match media_transport {
-            sip_core::MediaTransport::Udp => 0,
+            sip_core::MediaTransport::Udp => udp_answer_port.expect("已校验 UDP 本端端口"),
             sip_core::MediaTransport::TcpActive => 9,
             sip_core::MediaTransport::TcpPassive => passive_listener
                 .as_ref()
@@ -4905,22 +4939,28 @@ impl DeviceSimulator {
                 if start_rx.await.is_err() {
                     return;
                 }
-                let target = match (media_transport, passive_listener) {
-                    (sip_core::MediaTransport::TcpPassive, Some(listener)) => {
+                let target = match (media_transport, passive_listener, udp_socket) {
+                    (sip_core::MediaTransport::TcpPassive, Some(listener), _) => {
                         media_rtp::RtpTarget::TcpPassive {
                             listener,
                             accept_timeout: TCP_PASSIVE_ACCEPT_TIMEOUT,
                         }
                     }
-                    (sip_core::MediaTransport::TcpActive, _)
-                    | (sip_core::MediaTransport::TcpPassive, None) => {
+                    (sip_core::MediaTransport::TcpActive, _, _)
+                    | (sip_core::MediaTransport::TcpPassive, None, _) => {
                         // 200 OK 一发出就立刻连:平台侧的媒体端口在其发 INVITE 之前
                         // 就已经在监听,这里再等只会白白错过窗口。原先固定 sleep 300ms,
                         // 遇到平台在 200 OK 后 ~100ms 就发 BYE 的场景(紫光华智就是这样),
                         // 连接还没发起就被 BYE 取消,推流永远建不起来。
                         media_rtp::RtpTarget::TcpActive(rtp_dst)
                     }
-                    (sip_core::MediaTransport::Udp, _) => media_rtp::RtpTarget::Udp(rtp_dst),
+                    (sip_core::MediaTransport::Udp, _, Some(socket)) => {
+                        media_rtp::RtpTarget::UdpBound {
+                            socket,
+                            dst: rtp_dst,
+                        }
+                    }
+                    (sip_core::MediaTransport::Udp, _, None) => media_rtp::RtpTarget::Udp(rtp_dst),
                 };
                 // GB28181 的音频复用在 PS 内部,SDP 没有可靠的"不要音频"信号,
                 // 直播与回放都按源能力带音频;PushOptions 保留按会话关闭的能力。
@@ -5790,6 +5830,8 @@ y=0100000099\r\n";
             }
         };
         assert!(answer.contains("a=setup:passive\r\n"), "answer: {answer}");
+        assert!(answer.contains("a=sendonly\r\n"), "answer: {answer}");
+        assert!(answer.contains("y=0100000099\r\n"), "answer: {answer}");
         let answer_sdp = sip_core::SessionDescription::parse(&answer).unwrap();
         let port = answer_sdp.media.port;
         assert_ne!(port, 9, "设备被动时必须写真实监听端口");
@@ -5809,6 +5851,101 @@ y=0100000099\r\n";
         platform_media.read_exact(&mut pkt).await.unwrap();
         assert_eq!(pkt[0], 0x80);
         assert_eq!(&pkt[8..12], &100_000_099u32.to_be_bytes());
+
+        sim.stop_shared_media().await;
+    }
+
+    /// UDP 点播 200 OK 必须写本端真实源端口与 a=sendonly,并原样回显 10 位 y=。
+    /// 端口写 0 会被 RFC 3264 视为拒绝该媒体,部分平台(如 UVP)会在 ACK 后立刻 BYE。
+    #[tokio::test]
+    async fn invite_udp_answer回填真实端口_sendonly_并保留ssrc前导零() {
+        use sip_core::{Method, Request};
+
+        let device_tp = SipTransport::bind_udp("127.0.0.1:0").await.unwrap();
+        let platform_tp = SipTransport::bind_udp("127.0.0.1:0").await.unwrap();
+        let platform_addr = platform_tp.local_addr().unwrap();
+        let device_addr = device_tp.local_addr().unwrap();
+        let platform_media = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let media_port = platform_media.local_addr().unwrap().port();
+        let mut cfg = test_cfg("127.0.0.1", platform_addr.port());
+        cfg.light_bitrate_kbps = Some(128);
+        let sim = Arc::new(DeviceSimulator::with_observer(
+            cfg,
+            Arc::new(common::NoopObserver),
+        ));
+        let platform_task = tokio::spawn(mock_platform_register(
+            platform_tp.clone(),
+            device_addr,
+            sim.call_id().to_string(),
+            3_600,
+        ));
+        sim.register(&device_tp, "127.0.0.1", device_addr.port())
+            .await
+            .unwrap();
+        platform_task.await.unwrap();
+
+        let sdp = format!(
+            "v=0\r\n\
+o=34020000002000000001 0 0 IN IP4 127.0.0.1\r\n\
+s=Play\r\n\
+c=IN IP4 127.0.0.1\r\n\
+t=0 0\r\n\
+m=video {media_port} RTP/AVP 96\r\n\
+a=rtpmap:96 PS/90000\r\n\
+a=recvonly\r\n\
+y=0800000003\r\n"
+        );
+        let mut h = Headers::new();
+        h.set("Via", "SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bKinvu");
+        h.set("From", "<sip:34020000002000000001@3402>;tag=p1");
+        h.set("To", "<sip:34020000001320000001@3402>");
+        h.set("Call-ID", "inv-udp-1");
+        h.set("CSeq", "1 INVITE");
+        h.set("Content-Type", "application/sdp");
+        let invite = Request {
+            method: Method::Invite,
+            uri: "sip:34020000001320000001@127.0.0.1".into(),
+            headers: h,
+            body: sdp.into_bytes(),
+        };
+        let mut presp = platform_tp.register("inv-udp-1");
+        let incoming = sip_core::Incoming {
+            message: SipMessage::Request(invite),
+            from: platform_addr,
+        };
+        assert!(sim.answer_inbound(&device_tp, &incoming).await.unwrap());
+
+        let answer = loop {
+            let got = tokio::time::timeout(std::time::Duration::from_secs(2), presp.recv())
+                .await
+                .expect("超时未收到 INVITE 应答")
+                .expect("应答通道关闭");
+            if let SipMessage::Response(resp) = got.message {
+                if resp.status == 200 {
+                    break String::from_utf8(resp.body).unwrap();
+                }
+            }
+        };
+        assert!(answer.contains("a=sendonly\r\n"), "answer: {answer}");
+        assert!(answer.contains("y=0800000003\r\n"), "answer: {answer}");
+        assert!(!answer.contains("y=800000003"), "answer: {answer}");
+        assert!(!answer.contains("m=video 0 "), "answer: {answer}");
+        let answer_sdp = sip_core::SessionDescription::parse(&answer).unwrap();
+        let port = answer_sdp.media.port;
+        assert_ne!(port, 0, "UDP answer 必须写本端真实源端口");
+
+        let mut buf = vec![0u8; 2048];
+        let (n, from) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            platform_media.recv_from(&mut buf),
+        )
+        .await
+        .expect("超时未收到 RTP")
+        .unwrap();
+        assert!(n >= 12);
+        assert_eq!(buf[0], 0x80);
+        assert_eq!(&buf[8..12], &800_000_003u32.to_be_bytes());
+        assert_eq!(from.port(), port, "RTP 源端口应与 SDP answer 的 m=video 端口一致");
 
         sim.stop_shared_media().await;
     }

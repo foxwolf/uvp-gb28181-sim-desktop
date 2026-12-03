@@ -106,14 +106,22 @@ impl RtpSender {
     /// UDP 模式:绑定本地随机端口,面向 `dst` 发送。
     pub async fn new(dst: SocketAddr, ssrc: u32) -> Result<Self> {
         let socket = UdpSocket::bind("0.0.0.0:0").await.map_err(Error::Io)?;
-        Ok(RtpSender {
+        Ok(Self::from_udp_socket(socket, dst, ssrc))
+    }
+
+    /// 使用调用方已绑定的 UDP 套接字发送。
+    ///
+    /// 点播 200 OK 需要把本端真实源端口写进 SDP answer(RFC 3264:
+    /// 端口 0 表示拒绝该媒体),因此套接字必须在发应答前绑定。
+    pub fn from_udp_socket(socket: UdpSocket, dst: SocketAddr, ssrc: u32) -> Self {
+        RtpSender {
             channel: Channel::Udp { socket, dst },
             ssrc,
             payload_type: PT_PS,
             seq: 0,
             max_payload: 1400,
             stats: Arc::new(SendStats::default()),
-        })
+        }
     }
 
     /// TCP-ACTIVE 模式:主动连接平台(WVP 的 TCP-PASSIVE 监听端),RFC 4571 分帧。
@@ -140,7 +148,10 @@ impl RtpSender {
             .await
             .map_err(|_| {
                 tracing::warn!(?local, ?timeout, "TCP-PASSIVE 等待平台连入超时");
-                Error::Media(format!("TCP 被动模式等待平台连入超时({}s)", timeout.as_secs()))
+                Error::Media(format!(
+                    "TCP 被动模式等待平台连入超时({}s)",
+                    timeout.as_secs()
+                ))
             })?
             .map_err(Error::Io)?;
         tracing::info!(?local, %peer, "TCP-PASSIVE 平台已连入");
