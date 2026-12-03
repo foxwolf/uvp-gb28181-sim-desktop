@@ -195,8 +195,13 @@ pub async fn push_stream_controlled(
 
 /// RTP 发送目标。
 pub enum RtpTarget {
-    /// UDP 发往平台地址。
+    /// UDP 发往平台地址(内部再绑定本端临时端口)。
     Udp(SocketAddr),
+    /// 使用已绑定的 UDP 套接字发往平台,以便 SDP answer 能写真实源端口。
+    UdpBound {
+        socket: tokio::net::UdpSocket,
+        dst: SocketAddr,
+    },
     /// 设备主动连接平台 TCP 监听端口。
     TcpActive(SocketAddr),
     /// 设备在已绑定的端口上等平台连入。监听端口必须在 200 OK 前绑定,
@@ -211,6 +216,13 @@ impl RtpTarget {
     fn describe(&self) -> String {
         match self {
             Self::Udp(dst) => format!("udp://{dst}"),
+            Self::UdpBound { dst, socket } => format!(
+                "udp://{dst} (src {})",
+                socket
+                    .local_addr()
+                    .map(|addr| addr.to_string())
+                    .unwrap_or_else(|_| "?".into())
+            ),
             Self::TcpActive(dst) => format!("tcp-active://{dst}"),
             Self::TcpPassive { listener, .. } => format!(
                 "tcp-passive://{}",
@@ -225,6 +237,7 @@ impl RtpTarget {
     async fn connect(self, ssrc: u32) -> Result<RtpSender> {
         match self {
             Self::Udp(dst) => RtpSender::new(dst, ssrc).await,
+            Self::UdpBound { socket, dst } => Ok(RtpSender::from_udp_socket(socket, dst, ssrc)),
             Self::TcpActive(dst) => RtpSender::new_tcp(dst, ssrc).await,
             Self::TcpPassive {
                 listener,
@@ -660,10 +673,13 @@ mod tests {
             .await
             .unwrap();
         let mut len = [0u8; 2];
-        tokio::time::timeout(std::time::Duration::from_secs(2), platform.read_exact(&mut len))
-            .await
-            .expect("超时未收到 RFC 4571 帧")
-            .unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            platform.read_exact(&mut len),
+        )
+        .await
+        .expect("超时未收到 RFC 4571 帧")
+        .unwrap();
         let len = u16::from_be_bytes(len) as usize;
         assert!(len >= 12);
         let mut pkt = vec![0u8; len];
